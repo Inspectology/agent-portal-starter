@@ -1589,18 +1589,19 @@ function relationshipId(record, name, expectedType, allowNull = false) {
   return id;
 }
 
-function assertInspectionScope(records, companyId, connectionId) {
-  for (const record of records) {
+// Spectora may include unrelated connections in a filtered collection.
+// Validate company and relationship structure before selecting either agent role.
+function inspectionsForAgent(records, companyId, connectionId) {
+  validatedPositiveDecimalId(connectionId, 'Spectora connection ID');
+  return records.filter(record => {
     if (Object.hasOwn(record?.attributes || {}, 'company_id') && String(record.attributes.company_id ?? '') !== String(companyId)) {
       throw authError('Upstream inspection company attribute mismatch', 403);
     }
     if (String(relationshipId(record, 'company', 'company') ?? '') !== String(companyId)) throw authError('Upstream inspection company scope mismatch', 403);
     const buyingAgentId = relationshipId(record, 'buying_agent', 'connection', true);
     const sellingAgentId = relationshipId(record, 'selling_agent', 'connection', true);
-    if (buyingAgentId !== connectionId && sellingAgentId !== connectionId) {
-      throw authError('Upstream inspection connection scope mismatch', 403);
-    }
-  }
+    return buyingAgentId === connectionId || sellingAgentId === connectionId;
+  });
 }
 
 function mapInspection(insp) {
@@ -2358,7 +2359,7 @@ function createPortal(options = {}) {
       'filter[connection_id]': connectionId, include: 'buying_agent,selling_agent,company', sort: '-datetime', 'page[size]': '50'
     }));
     if (!Array.isArray(inspections.data)) throw authError('Upstream inspections data missing', 403);
-    assertInspectionScope(inspections.data, scope, connectionId);
+    const history = inspectionsForAgent(inspections.data, scope, connectionId);
     const attrs = connection.attributes || {};
     const statAttrs = stats.data?.[0]?.attributes || {};
     return {
@@ -2383,7 +2384,7 @@ function createPortal(options = {}) {
         overallCount: Number(statAttrs.overall_inspections_count || 0)
       },
       tier: sample.tier,
-      inspections: (inspections.data || []).map(mapInspection)
+      inspections: history.map(mapInspection)
     };
   }
 
@@ -4124,9 +4125,9 @@ function createPortal(options = {}) {
           }));
 
           if (!Array.isArray(inspections.data)) throw authError('Upstream inspection lookup data missing', 502);
-          assertInspectionScope(inspections.data, config.companyId, connectionId);
+          const matchingInspections = inspectionsForAgent(inspections.data, config.companyId, connectionId);
 
-          const candidates = inspections.data.map(record => {
+          const candidates = matchingInspections.map(record => {
             const attrs = record.attributes || {};
             return {
               id: String(record.id || ''),
@@ -4804,10 +4805,10 @@ function createPortal(options = {}) {
           }));
 
           if (!Array.isArray(inspections.data)) throw authError('Upstream inspection search data missing', 502);
-          assertInspectionScope(inspections.data, config.companyId, connectionId);
+          const matchingInspections = inspectionsForAgent(inspections.data, config.companyId, connectionId);
 
           sendJson(res, 200, {
-            inspections: inspections.data.map(mapInspection)
+            inspections: matchingInspections.map(mapInspection)
           });
           status = 200;
           return;
@@ -4829,7 +4830,9 @@ function createPortal(options = {}) {
           );
 
           assertRecordId(detail.data, inspectionId, 'inspection');
-          assertInspectionScope([detail.data], config.companyId, connectionId);
+          if (!inspectionsForAgent([detail.data], config.companyId, connectionId).length) {
+            throw authError('Inspection not found for this agent', 403);
+          }
 
           const contacts = mergeInspectorContacts(
             inspectorContactsFromDetail(detail),
