@@ -46,6 +46,7 @@ const {
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const SAMPLE_PATH = path.join(ROOT, 'data', 'sample-agent.json');
+const usage = require('./ops/spectora-usage');
 const SPECTORA_ORIGIN = 'https://connect.spectora.com';
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_BYTES = 1_000_000;
@@ -1824,13 +1825,16 @@ function readUpstreamJson(response, maxBytes) {
 }
 
 function createHttpsUpstream(config, transport = https) {
-  return endpoint => new Promise((resolve, reject) => {
+  return async (endpoint,stage) => {
+    let received;
+    try { return await new Promise((resolve, reject) => {
     const url = new URL(endpoint, SPECTORA_ORIGIN);
     if (url.origin !== SPECTORA_ORIGIN) return reject(new Error('Unapproved upstream origin'));
     const request = transport.get(url, {
       headers: { Authorization: `Bearer ${config.apiKey}`, Accept: 'application/json' },
       timeout: config.upstreamTimeoutMs
     }, response => {
+      received=response;
       if (response.statusCode < 200 || response.statusCode > 299) {
         response.resume();
         reject(new UpstreamHttpError(response.statusCode));
@@ -1840,7 +1844,10 @@ function createHttpsUpstream(config, transport = https) {
     });
     request.on('timeout', () => request.destroy(new Error('Spectora API timeout')));
     request.on('error', reject);
-  });
+  }); } finally {
+      await usage.count(usage.label(stage),received?.statusCode||0,received?.headers);
+    }
+  };
 }
 
 function query(pathname, filters) {
@@ -2325,7 +2332,7 @@ function createPortal(options = {}) {
 
   async function fetchUpstream(stage, endpoint) {
     try {
-      return await upstreamGet(endpoint);
+      return await upstreamGet(endpoint,stage);
     } catch (error) {
       error.safeDetail = error instanceof UpstreamHttpError
         ? `${stage} returned HTTP ${error.upstreamStatus}`
@@ -2334,6 +2341,7 @@ function createPortal(options = {}) {
     }
   }
 
+  const dashboardCache=usage.agentCache(nowMs);
   async function getAgentPayload(connectionId) {
     const sample = applyCustomization(readSampleAgent(), config.branding, config.demoAgent, config.demoTier);
     if (config.mode === 'demo') return { ...sample, meta: { mode: 'demo' } };
@@ -2504,16 +2512,23 @@ function createPortal(options = {}) {
     const records = [];
 
     for (let page = 1; page <= 10; page += 1) {
-      const response = await fetchUpstream('Vendor payables inspection lookup', query('/v2/inspections', {
+      const params = {
         'filter[datetime_greater_than]': startIso,
         'filter[datetime_less_than]': endIso,
         'filter[include_canceled]': 'true',
         'page[number]': String(page),
         'page[size]': '200',
         sort: 'datetime'
-      }));
+      };
+      const fetchPage = args => fetchUpstream('Vendor payables inspection lookup', query('/v2/inspections', args));
+      let response;
+      try { response = await fetchPage({...params,include:'inspection_attachments'}); }
+      catch (error) {
+        if (![400,422].includes(error.upstreamStatus) && !/exceeded size limit/.test(error.message)) throw error;
+        response = await fetchPage(params);
+      }
       const data = Array.isArray(response?.data) ? response.data : [];
-      records.push(...data);
+      if (data.length) records.push(...usage.payrollPage(response));
       const pagination = response?.meta?.pagination || {};
       if (!pagination.next || data.length < 200) break;
     }
@@ -2547,8 +2562,12 @@ function createPortal(options = {}) {
   }
 
   async function ivyAttachmentsForPayables(inspections) {
-    const relevant = inspections;
     const result = {};
+    const relevant = inspections.filter(inspection => {
+      if (!Array.isArray(inspection.preloadedReports)) return true;
+      result[String(inspection.id)] = inspection.preloadedReports;
+      return false;
+    });
 
     for (let index = 0; index < relevant.length; index += 8) {
       const batch = relevant.slice(index, index + 8);
@@ -4774,7 +4793,7 @@ function createPortal(options = {}) {
         }
 
         if (req.method === 'GET' && operation === '') {
-          const payload = await getAgentPayload(connectionId);
+          const payload = await dashboardCache.read(connectionId, () => getAgentPayload(connectionId));
           if (!payload) { sendJson(res, 404, { error: 'Agent not found' }); status = 404; return; }
           sendJson(res, 200, payload); status = 200; return;
         }

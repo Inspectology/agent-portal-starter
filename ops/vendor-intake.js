@@ -822,8 +822,9 @@ function createVendorIntakePlan({
   };
 }
 
-async function spectoraJson(apiKey, path) {
-  const response = await fetch(`https://connect.spectora.com${path}`, {
+const {meteredFetch} = require('./spectora-usage');
+async function spectoraJson(apiKey, path, source='IVY vendor matching') {
+  const response = await meteredFetch(source,`https://connect.spectora.com${path}`, {
     headers: {
       Authorization: `Bearer ${apiKey}`,
       Accept: 'application/json'
@@ -875,7 +876,7 @@ async function listSpectoraAttachmentPage(apiKey, page = 1, pageSize = 200) {
     'page[size]': String(pageSize),
     sort: '-created_at'
   });
-  return spectoraJson(apiKey, `/v2/inspection_attachments?${params.toString()}`);
+  return spectoraJson(apiKey, `/v2/inspection_attachments?${params.toString()}`, 'IVY metadata scan');
 }
 
 async function uploadSpectoraAttachment(apiKey, {
@@ -905,7 +906,7 @@ async function uploadSpectoraAttachment(apiKey, {
     filename || 'vendor-report.pdf'
   );
 
-  const response = await fetch('https://connect.spectora.com/v2/inspection_attachments', {
+  const response = await meteredFetch('IVY uploads','https://connect.spectora.com/v2/inspection_attachments', {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}` },
     body: form
