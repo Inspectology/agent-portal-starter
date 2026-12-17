@@ -29,7 +29,7 @@ test('mock upstream records only status, source, quota metadata, including rejec
  const old=global.fetch,token=process.env.INSPECTOLOGY_USAGE_TOKEN;
  const seen=[];
  process.env.INSPECTOLOGY_USAGE_TOKEN='fixture';
- global.fetch=async(url,options)=>{assert.equal(url,'https://www.inspectologymd.com/my-home/metrics');seen.push(JSON.parse(options.body));return {ok:true}};
+ global.fetch=async(url,options)=>{if(url.endsWith('/guard'))return {status:200,json:async()=>({allowed:true})};assert.equal(url,'https://www.inspectologymd.com/my-home/metrics');seen.push(JSON.parse(options.body));return {ok:true}};
  try{
  const get=createHttpsUpstream({apiKey:'fixture',upstreamTimeoutMs:5000,upstreamMaxBytes:500},{get(url,opts,cb){
  const res=Readable.from([Buffer.from('{}')]);res.statusCode=seen.length?429:200;res.headers={'spectora-quota-used':'325'};cb(res);return new EventEmitter();
@@ -39,4 +39,42 @@ test('mock upstream records only status, source, quota metadata, including rejec
  assert.deepEqual(seen.map(x=>[x.status,x.source,x.used]),[[200,'Agent dashboard','325'],[429,'IVY payroll','325']]);
  assert.equal(JSON.stringify(seen).includes('private-id'),false);
  }finally{global.fetch=old;if(token)process.env.INSPECTOLOGY_USAGE_TOKEN=token;else delete process.env.INSPECTOLOGY_USAGE_TOKEN}
+});
+test('guard fails closed, isolates actors, pauses after a provider 429 and leaves payroll available',async t=>{
+ const guard=require('./ops/portal-guard');
+ const token=process.env.INSPECTOLOGY_USAGE_TOKEN;
+ t.after(()=>{if(token)process.env.INSPECTOLOGY_USAGE_TOKEN=token;else delete process.env.INSPECTOLOGY_USAGE_TOKEN});
+ let calls=0,status=200,actors=[];
+ t.mock.method(global,'fetch',async(url,opts)=>{
+   if(url.endsWith('/metrics'))return {ok:true};
+   assert.equal(url,'https://www.inspectologymd.com/my-home/guard');
+   actors.push(opts.headers['X-Portal-Actor']);
+   return {status,json:async()=>({allowed:status===200})};
+ });
+ const get=createHttpsUpstream({apiKey:'dummy',upstreamTimeoutMs:5000,upstreamMaxBytes:500},{get(url,opts,cb){
+   calls++;const res=Readable.from([Buffer.from('{}')]);res.statusCode=calls===2?429:200;res.headers={};cb(res);return new EventEmitter();
+ }});
+ const run=id=>guard.context.run({id},()=>get('/v2/connections/'+id,'Connection lookup'));
+ delete process.env.INSPECTOLOGY_USAGE_TOKEN;
+ await assert.rejects(run('35'),{statusCode:503});
+ process.env.INSPECTOLOGY_USAGE_TOKEN='dummy';
+ status=503;await assert.rejects(run('35'),{statusCode:503});
+ status=429;await assert.rejects(run('35'),{statusCode:429});
+ status=200;await assert.rejects(run('35'),{statusCode:429});
+ assert.equal(calls,0);
+ await run('36');assert.equal(actors[0],actors[1]);assert.notEqual(actors[1],actors[2]);
+ await assert.rejects(run('37'),{statusCode:429});
+ await assert.rejects(run('38'),{statusCode:429});
+ assert.equal(calls,2);
+ await get('/v2/inspections','Vendor payables inspection lookup');assert.equal(calls,3);
+});
+test('stats throttling stops history; no repeated dashboard retries',async()=>{
+ const env={PORTAL_MODE:'live',SPECTORA_API_KEY:'fake',SPECTORA_COMPANY_ID:'1',PORTAL_SIGNING_SECRET:'x'.repeat(40)};
+ let calls=0;
+ const portal=require('./server').createPortal({env,upstreamGet:async(path,stage)=>{
+   calls++;
+   if(stage==='Connection lookup')return {data:{id:'10',attributes:{company_id:'1'}}};
+   throw Object.assign(Error('limited'),{statusCode:429});
+ }});
+ await assert.rejects(portal.getAgentPayload('10'),{statusCode:429});assert.equal(calls,2);
 });
