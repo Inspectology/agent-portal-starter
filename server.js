@@ -16,6 +16,7 @@ const { buildVendorPayablesReport } = require('./ops/vendor-payables');
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const SAMPLE_PATH = path.join(ROOT, 'data', 'sample-agent.json');
+const guard = require('./ops/portal-guard');
 const usage = require('./ops/spectora-usage');
 const SPECTORA_ORIGIN = 'https://connect.spectora.com';
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -1269,18 +1270,23 @@ function readUpstreamJson(response, maxBytes) {
 
 function createHttpsUpstream(config, transport = https) {
   return async (endpoint,stage) => {
+    const source=usage.label(stage);
+    await guard.reserve(source);
     let received;
     try { return await new Promise((resolve, reject) => {
     const url = new URL(endpoint, SPECTORA_ORIGIN);
     if (url.origin !== SPECTORA_ORIGIN) return reject(new Error('Unapproved upstream origin'));
     const request = transport.get(url, {
-      headers: { Authorization: `Bearer ${config.apiKey}`, Accept: 'application/json' },
+      headers: { 'User-Agent': 'Inspectology/'+source.replaceAll(' ','-'), Authorization: `Bearer ${config.apiKey}`, Accept: 'application/json' },
       timeout: config.upstreamTimeoutMs
     }, response => {
       received=response;
       if (response.statusCode < 200 || response.statusCode > 299) {
         response.resume();
-        reject(new UpstreamHttpError(response.statusCode));
+        if(response.statusCode===429 && !source.startsWith('IVY ')){
+          guard.pause('*',900000);
+          reject(guard.limitError());
+        } else reject(new UpstreamHttpError(response.statusCode));
         return;
       }
       readUpstreamJson(response, config.upstreamMaxBytes).then(resolve, reject);
@@ -1319,6 +1325,7 @@ async function updateSpectoraAgentPhoto(config, connectionId, imageBuffer) {
       'profile.jpg'
     );
 
+    await guard.reserve('Agent actions');
     const response = await usage.meteredFetch('Agent actions',
       `${SPECTORA_ORIGIN}/v2/connections/${encodeURIComponent(connectionId)}`,
       {
@@ -1845,7 +1852,7 @@ function createPortal(options = {}) {
         const retryableStatus = status === 500 || status === 502 || status === 503 || status === 504;
         const retryableNetwork = !status && /timeout|ECONNRESET|ETIMEDOUT|socket hang up/i.test(String(error?.message || ''));
 
-        if ((!retryableStatus && !retryableNetwork) || attempt === 2) break;
+        if (!stage.startsWith('Vendor payables') || (!retryableStatus && !retryableNetwork) || attempt === 2) break;
         await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
       }
     }
@@ -2291,7 +2298,10 @@ function createPortal(options = {}) {
 
 
   const dashboardCache=usage.agentCache(nowMs);
-  async function getAgentPayload(connectionId) {
+  function getAgentPayload(connectionId) {
+    return dashboardCache.read(connectionId,()=>guard.context.run({id:connectionId},()=>loadAgentPayload(connectionId)));
+  }
+  async function loadAgentPayload(connectionId) {
     const sample = applyCustomization(readSampleAgent(), config.branding, config.demoAgent, config.demoTier);
     if (config.mode === 'demo') return { ...sample, meta: { mode: 'demo' } };
     const scope = config.companyId;
@@ -2316,7 +2326,8 @@ function createPortal(options = {}) {
         assertCompanyScope(stats.data, scope);
         statAttrs = stats.data[0]?.attributes || {};
       }
-    } catch {
+    } catch (error) {
+      if(error.statusCode===429 || error.statusCode===503) throw error;
       statAttrs = {};
     }
 
@@ -2400,7 +2411,10 @@ function createPortal(options = {}) {
     res.end(file.body);
   }
 
-  async function handleRequest(req, res) {
+  function handleRequest(req,res) {
+    return guard.context.run({},()=>dispatch(req,res));
+  }
+  async function dispatch(req, res) {
     const startedAt = nowMs();
     let pathname = '<malformed>';
     let status = 500;
@@ -2817,6 +2831,7 @@ function createPortal(options = {}) {
         }
         if (req.method === 'GET' && pathname === '/api/admin/report-test') {
           const connectionId = validatedPositiveDecimalId(url.searchParams.get('connectionId'), 'Spectora connection ID');
+          guard.context.getStore().id=connectionId;
           const address = String(url.searchParams.get('address') || '').trim();
           const date = String(url.searchParams.get('date') || '').trim();
 
@@ -3013,6 +3028,7 @@ function createPortal(options = {}) {
         if (req.method === 'POST' && pathname === '/api/admin/invite') {
           const body = await readJsonBody(req);
           const connectionId = validatedPositiveDecimalId(body.connectionId, 'Spectora connection ID');
+          guard.context.getStore().id=connectionId;
           const connectionResponse = await fetchUpstream('Invite agent lookup', `/v2/connections/${encodeURIComponent(connectionId)}`);
           assertRecordId(connectionResponse.data, connectionId, 'connection');
           assertCompanyScope([connectionResponse.data], config.companyId);
@@ -3027,6 +3043,7 @@ function createPortal(options = {}) {
       if (pathname.startsWith('/api/agent/')) {
         const parts = pathname.slice('/api/agent/'.length).split('/').filter(Boolean);
         const connectionId = parts[0] || '';
+        guard.context.getStore().id=connectionId;
         const operation = parts[1] || '';
         if (!connectionId) { sendJson(res, 400, { error: 'Missing connection ID' }); status = 400; return; }
 
@@ -3039,7 +3056,7 @@ function createPortal(options = {}) {
         }
 
         if (req.method === 'GET' && operation === '') {
-          const payload = await dashboardCache.read(connectionId, () => getAgentPayload(connectionId));
+          const payload = await getAgentPayload(connectionId);
           if (!payload) { sendJson(res, 404, { error: 'Agent not found' }); status = 404; return; }
           sendJson(res, 200, payload); status = 200; return;
         }

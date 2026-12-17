@@ -21,7 +21,8 @@ function label(stage=''){
 }
 async function meteredFetch(source,url,options) {
   let response;
-  try { response=await fetch(url,options); return response; }
+  try { response=await fetch(url,{...options,redirect:'error',headers:{...options.headers,'User-Agent':'Inspectology/'+source.replaceAll(' ','-')}});
+    if(response.status===429 && source==='Agent actions')require('./portal-guard').pause('*',900000); return response; }
   finally { await count(source,response?.status||0,response?.headers); }
 }
 function agentCache(now=Date.now,report=count) {
